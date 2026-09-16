@@ -617,6 +617,113 @@ func TestViewShowsDownColumnWhenTargetIsDown(t *testing.T) {
 	}
 }
 
+// --- v1.2.1: down timer includes the first 5 lost pings, and stays
+// visible (frozen) for a minute after recovery ---
+
+func TestFormatDownDuringActiveOutageIncludesInitialFailures(t *testing.T) {
+	// DownSince, as produced by the pinger, is stamped at the streak's
+	// FIRST failure — not when the 5-failure threshold was crossed.
+	// formatDown just does time.Since(DownSince), so this is really
+	// confirming formatDown doesn't apply any additional offset that
+	// would hide that: a DownSince from 35s ago must read ~35s, not
+	// ~30s (as it would if something were quietly subtracting the
+	// grace/threshold window).
+	s := pinger.StatsUpdate{DownSince: time.Now().Add(-35 * time.Second)}
+	got := formatDown(s)
+	if got != "35s" && got != "36s" {
+		t.Errorf("expected approximately 35s elapsed, got %q", got)
+	}
+}
+
+func TestFormatDownShowsFrozenValueDuringGracePeriod(t *testing.T) {
+	s := pinger.StatsUpdate{
+		RecoveredAt:      time.Now().Add(-10 * time.Second),
+		LastDownDuration: 42 * time.Second,
+	}
+	if got := formatDown(s); got != "42s" {
+		t.Errorf("expected the frozen 42s outage duration during the grace period, got %q", got)
+	}
+}
+
+func TestFormatDownFrozenValueDoesNotLiveIncrement(t *testing.T) {
+	// The grace-period value is the FINAL outage length, frozen at
+	// recovery — it must not keep counting up like the live DownSince
+	// path does. Same LastDownDuration, two different RecoveredAt
+	// times (both still within the grace window) must render
+	// identically.
+	base := pinger.StatsUpdate{LastDownDuration: 20 * time.Second}
+	a := base
+	a.RecoveredAt = time.Now().Add(-5 * time.Second)
+	b := base
+	b.RecoveredAt = time.Now().Add(-45 * time.Second)
+	if got := formatDown(a); got != "20s" {
+		t.Errorf("expected frozen 20s, got %q", got)
+	}
+	if got := formatDown(b); got != "20s" {
+		t.Errorf("expected frozen 20s regardless of how long ago recovery happened (within grace), got %q", got)
+	}
+}
+
+func TestFormatDownClearsAfterGracePeriodExpires(t *testing.T) {
+	s := pinger.StatsUpdate{
+		RecoveredAt:      time.Now().Add(-61 * time.Second), // just past the 1-minute grace window
+		LastDownDuration: 42 * time.Second,
+	}
+	if got := formatDown(s); got != "—" {
+		t.Errorf("expected placeholder once the grace period has elapsed, got %q", got)
+	}
+}
+
+func TestFormatDownActiveOutageTakesPriorityOverGracePeriod(t *testing.T) {
+	// Defensive: if a StatsUpdate somehow carried both an active
+	// DownSince AND a recent RecoveredAt (shouldn't happen given the
+	// pinger's own logic, but the UI's formatDown shouldn't silently
+	// prefer the stale grace-period value over the live one), the
+	// active outage must win.
+	s := pinger.StatsUpdate{
+		DownSince:        time.Now().Add(-5 * time.Second),
+		RecoveredAt:      time.Now().Add(-2 * time.Second),
+		LastDownDuration: 99 * time.Second,
+	}
+	got := formatDown(s)
+	if got != "5s" {
+		t.Errorf("expected the live active-outage value (5s) to take priority, got %q", got)
+	}
+}
+
+func TestDownLevelDuringGracePeriodIsWarnNotCritical(t *testing.T) {
+	s := pinger.StatsUpdate{RecoveredAt: time.Now().Add(-10 * time.Second), LastDownDuration: 30 * time.Second}
+	if got := downLevel(s); got != levelWarn {
+		t.Errorf("expected levelWarn during the post-recovery grace period, got %d", got)
+	}
+}
+
+func TestDownLevelAfterGracePeriodIsNeutral(t *testing.T) {
+	s := pinger.StatsUpdate{RecoveredAt: time.Now().Add(-61 * time.Second), LastDownDuration: 30 * time.Second}
+	if got := downLevel(s); got != levelNeutral {
+		t.Errorf("expected levelNeutral once the grace period has elapsed, got %d", got)
+	}
+}
+
+func TestViewShowsFrozenDownValueDuringGracePeriod(t *testing.T) {
+	updates := make(chan pinger.StatsUpdate, 4)
+	m := newTestModel([]string{"1.1.1.1"}, updates, false, false)
+	m.termWidth = 200
+
+	mm, _ := m.Update(statsMsg{
+		TargetID:         "1.1.1.1",
+		Sent:             20,
+		Recv:             20,
+		RTT:              5 * time.Millisecond,
+		RecoveredAt:      time.Now().Add(-3 * time.Second),
+		LastDownDuration: 27 * time.Second,
+	})
+	view := mm.(Model).View()
+	if !strings.Contains(view, "27s") {
+		t.Errorf("expected the frozen 27s outage duration still visible after recovery, got:\n%s", view)
+	}
+}
+
 func TestViewWhenAllTargetsDropped(t *testing.T) {
 	updates := make(chan pinger.StatsUpdate, 4)
 	m := newTestModel([]string{"1.1.1.1"}, updates, false, false)

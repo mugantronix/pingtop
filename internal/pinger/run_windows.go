@@ -54,7 +54,9 @@ func (p *Pinger) Run(ctx context.Context) error {
 	var lastTTL atomic.Int32
 	var lastTimedOut atomic.Bool
 	var consecutiveFails atomic.Int64
-	var downSinceNano atomic.Int64 // 0 = not currently down
+	var streakStartNano atomic.Int64 // 0 = no active failure streak; set on the streak's FIRST failure
+	var recoveredAtNano atomic.Int64 // 0 = nothing to show; set when an actual down state (threshold crossed) ends
+	var lastDownDurNano atomic.Int64 // frozen length of the outage that just ended, paired with recoveredAtNano
 	minRTT.Store(math.MaxInt64)
 
 	// downThreshold matches the "quando falliscono più di 5 ping"
@@ -62,24 +64,38 @@ func (p *Pinger) Run(ctx context.Context) error {
 	// 6th consecutive failed round (5 fails is not yet "more than 5").
 	const downThreshold = 5
 
-	// markFailure records one failed round (timeout or hard error) and
-	// flips the target into the down state once consecutiveFails
-	// exceeds downThreshold. Idempotent about downSinceNano — it only
-	// ever sets it once per outage, never bumping it forward on
-	// subsequent failures within the same outage, so DownSince always
-	// reflects when the outage actually started.
+	// markFailure records one failed round (timeout or hard error).
+	// streakStartNano is stamped on the STREAK's first failure (n==1),
+	// not on the failure that crosses downThreshold — so once the
+	// down state becomes visible to the UI (see snapshot below, gated
+	// on n>downThreshold), DownSince already points back to that first
+	// failure and an elapsed-time display naturally includes the
+	// initial 5 failures instead of appearing to start from zero.
 	markFailure := func() {
 		n := consecutiveFails.Add(1)
-		if n > downThreshold && downSinceNano.Load() == 0 {
-			downSinceNano.Store(time.Now().UnixNano())
+		if n == 1 {
+			streakStartNano.Store(time.Now().UnixNano())
 		}
 	}
-	// markSuccess clears both the streak and the down state the moment
-	// a single reply comes back — "se il ping ritorna a funzionare si
-	// azzera" doesn't require 5 consecutive successes, just one.
+	// markSuccess clears the streak the moment a single reply comes
+	// back — "se il ping ritorna a funzionare si azzera" doesn't
+	// require 5 consecutive successes, just one. If the streak being
+	// cleared had actually crossed downThreshold (i.e. the UI was
+	// showing a live DOWN value), freeze its final duration and stamp
+	// the recovery time so the UI can keep that frozen value visible
+	// for a grace period afterward — see RecoveredAt's doc on
+	// StatsUpdate. A streak that never crossed the threshold (a brief
+	// blip) clears silently, same as before: nothing was ever shown,
+	// so there's nothing to freeze or hold onto.
 	markSuccess := func() {
+		if consecutiveFails.Load() > downThreshold {
+			if start := streakStartNano.Load(); start != 0 {
+				lastDownDurNano.Store(time.Now().UnixNano() - start)
+			}
+			recoveredAtNano.Store(time.Now().UnixNano())
+		}
 		consecutiveFails.Store(0)
-		downSinceNano.Store(0)
+		streakStartNano.Store(0)
 	}
 
 	snapshot := func(rtt time.Duration, lastErr error) StatsUpdate {
@@ -92,8 +108,16 @@ func (p *Pinger) Run(ctx context.Context) error {
 			avg = time.Duration(sumRTT.Load() / n)
 		}
 		var downSince time.Time
-		if ns := downSinceNano.Load(); ns != 0 {
-			downSince = time.Unix(0, ns)
+		if consecutiveFails.Load() > downThreshold {
+			if start := streakStartNano.Load(); start != 0 {
+				downSince = time.Unix(0, start)
+			}
+		}
+		var recoveredAt time.Time
+		var lastDownDur time.Duration
+		if ra := recoveredAtNano.Load(); ra != 0 {
+			recoveredAt = time.Unix(0, ra)
+			lastDownDur = time.Duration(lastDownDurNano.Load())
 		}
 		return StatsUpdate{
 			TargetID: p.ID,
@@ -115,9 +139,11 @@ func (p *Pinger) Run(ctx context.Context) error {
 			// row would flash red for one frame then revert to green,
 			// which is the bug this field exists to prevent. See
 			// TimedOut's doc on StatsUpdate.
-			TimedOut:  lastTimedOut.Load(),
-			LastErr:   lastErr,
-			DownSince: downSince,
+			TimedOut:         lastTimedOut.Load(),
+			LastErr:          lastErr,
+			DownSince:        downSince,
+			LastDownDuration: lastDownDur,
+			RecoveredAt:      recoveredAt,
 		}
 	}
 

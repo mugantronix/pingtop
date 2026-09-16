@@ -188,6 +188,7 @@ func TestPingerDownSinceAfterFiveConsecutiveFailures(t *testing.T) {
 	var prevSent int64
 	var genuineRounds int
 	var firstDownSince time.Time
+	var round1SeenAt time.Time
 	for {
 		select {
 		case u := <-updates:
@@ -196,6 +197,9 @@ func TestPingerDownSinceAfterFiveConsecutiveFailures(t *testing.T) {
 			}
 			prevSent = u.Sent
 			genuineRounds++
+			if genuineRounds == 1 {
+				round1SeenAt = time.Now()
+			}
 			switch {
 			case genuineRounds <= 5:
 				if !u.DownSince.IsZero() {
@@ -206,6 +210,18 @@ func TestPingerDownSinceAfterFiveConsecutiveFailures(t *testing.T) {
 					t.Error("round 6: expected DownSince to be set once failures exceed 5, still zero")
 				}
 				firstDownSince = u.DownSince
+				// v1.2.1: DownSince must point back to round 1's
+				// failure (the start of the streak), not to "now"
+				// (when the threshold was crossed) — "il conteggio
+				// deve includere anche i primi 5 ping persi". Allow
+				// generous slack either side of round1SeenAt since
+				// that's only an approximation of the pinger's actual
+				// internal timestamp (captured from the test
+				// goroutine's own clock read, moments after the
+				// round1 message was delivered).
+				if diff := firstDownSince.Sub(round1SeenAt); diff > 2*time.Second || diff < -2*time.Second {
+					t.Errorf("round 6: DownSince=%v should be close to round 1's timestamp %v (first failure), not the threshold-crossing moment; diff=%v", firstDownSince, round1SeenAt, diff)
+				}
 			default:
 				if u.DownSince.IsZero() {
 					t.Errorf("round %d: DownSince reverted to zero while still failing", genuineRounds)

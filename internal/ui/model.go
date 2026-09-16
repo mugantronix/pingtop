@@ -1091,21 +1091,42 @@ func formatTTL(s pinger.StatsUpdate) string {
 	return "—"
 }
 
+// downGracePeriod is how long a recently-recovered target's final
+// outage duration stays visible in the DOWN column after the ping
+// starts working again, before falling back to the placeholder —
+// "quando il ping ritorna a funzionare, lascia visibile il valore per
+// 1 minuto" (v1.2.1).
+const downGracePeriod = time.Minute
+
 // formatDown reports how long a target has been continuously down
 // (more than 5 consecutive failed rounds — see DownSince's doc on
-// pinger.StatsUpdate), as a plain seconds count. Computed from
-// time.Since at render time rather than a value the pinger stamped
-// once, so the timer reads correctly between StatsUpdates rather than
-// only advancing once per ping round.
+// pinger.StatsUpdate). While actively down, this counts up live via
+// time.Since — and since DownSince is stamped at the FIRST failure of
+// the streak rather than the moment the 5-failure threshold was
+// crossed, the count already includes those initial failures the
+// first time it appears, instead of seeming to start from zero.
+//
+// Once recovered, the FINAL frozen duration (LastDownDuration) stays
+// visible for downGracePeriod after RecoveredAt, so a brief glance at
+// the table still shows "it was down for Ns" even after it's already
+// back up — then reverts to the placeholder once the grace period
+// elapses.
 func formatDown(s pinger.StatsUpdate) string {
-	if s.DownSince.IsZero() {
-		return "—"
+	if !s.DownSince.IsZero() {
+		secs := int64(time.Since(s.DownSince) / time.Second)
+		if secs < 0 {
+			secs = 0
+		}
+		return fmt.Sprintf("%ds", secs)
 	}
-	secs := int64(time.Since(s.DownSince) / time.Second)
-	if secs < 0 {
-		secs = 0
+	if !s.RecoveredAt.IsZero() && time.Since(s.RecoveredAt) < downGracePeriod {
+		secs := int64(s.LastDownDuration / time.Second)
+		if secs < 0 {
+			secs = 0
+		}
+		return fmt.Sprintf("%ds", secs)
 	}
-	return fmt.Sprintf("%ds", secs)
+	return "—"
 }
 
 // level classifies a metric value into a color bucket. levelNeutral
@@ -1197,9 +1218,17 @@ func lossLevel(s pinger.StatsUpdate) level {
 // downLevel is binary: a target is either currently down (critical)
 // or it isn't (neutral) — there's no "warn" middle ground for an
 // outage the way there is for RTT/jitter/loss magnitude.
+// downLevel is critical while actively down. During the post-recovery
+// grace period (see formatDown's doc) it drops to warn rather than
+// staying critical — the target isn't failing anymore, but the recent
+// outage is still worth a glance, distinct from "actively down right
+// now".
 func downLevel(s pinger.StatsUpdate) level {
 	if !s.DownSince.IsZero() {
 		return levelCrit
+	}
+	if !s.RecoveredAt.IsZero() && time.Since(s.RecoveredAt) < downGracePeriod {
+		return levelWarn
 	}
 	return levelNeutral
 }

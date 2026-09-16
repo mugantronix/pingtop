@@ -36,6 +36,13 @@ a few significant ways:
 - **Timed-out rounds are now visible.** A ping round with no reply marks the
   row's RTT/JITTER cells critical (red) while still showing the last known
   values, instead of silently leaving stale data on screen.
+- **New `DOWN` column.** Tracks how long a target has been continuously
+  unreachable, triggering after more than 5 consecutive failed rounds. The
+  timer includes those initial failures (it doesn't start from zero once it
+  appears), stays pinned to when the outage began, and — once the target
+  recovers — keeps showing the outage's final length for one minute before
+  clearing. Failed rounds also render as red markers inline in the SPARK
+  column.
 - Duration formatting throughout is fixed to always render in milliseconds
   (never falling back to seconds for an exact-zero value) with AVG/JITTER
   capped at 2 decimal places.
