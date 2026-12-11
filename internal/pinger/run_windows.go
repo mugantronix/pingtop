@@ -48,6 +48,11 @@ func (p *Pinger) Run(ctx context.Context) error {
 	pCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	// addr is the resolved address as text, stamped on every snapshot
+	// (pre-send ones included) so the UI always knows what this row
+	// is really pinging.
+	addr := packedIPv4String(dst)
+
 	var sent, recv atomic.Int64
 	var prevRTT, jitter atomic.Int64
 	var minRTT, sumRTT, maxRTT atomic.Int64
@@ -82,9 +87,9 @@ func (p *Pinger) Run(ctx context.Context) error {
 	// require 5 consecutive successes, just one. If the streak being
 	// cleared had actually crossed downThreshold (i.e. the UI was
 	// showing a live DOWN value), freeze its final duration and stamp
-	// the recovery time so the UI can keep that frozen value visible
-	// for a grace period afterward — see RecoveredAt's doc on
-	// StatsUpdate. A streak that never crossed the threshold (a brief
+	// the recovery time so the UI can keep that frozen value on
+	// screen afterward — see RecoveredAt's doc on StatsUpdate. A
+	// streak that never crossed the threshold (a brief
 	// blip) clears silently, same as before: nothing was ever shown,
 	// so there's nothing to freeze or hold onto.
 	markSuccess := func() {
@@ -121,6 +126,7 @@ func (p *Pinger) Run(ctx context.Context) error {
 		}
 		return StatsUpdate{
 			TargetID: p.ID,
+			Addr:     addr,
 			Sent:     sent.Load(),
 			Recv:     recv.Load(),
 			RTT:      rtt,
@@ -256,7 +262,7 @@ func resolveIPv4(host string) (uint32, error) {
 // what every Windows install already has in System32.
 
 var (
-	modIphlpapi        = syscall.NewLazyDLL("iphlpapi.dll")
+	modIphlpapi         = syscall.NewLazyDLL("iphlpapi.dll")
 	procIcmpCreateFile  = modIphlpapi.NewProc("IcmpCreateFile")
 	procIcmpCloseHandle = modIphlpapi.NewProc("IcmpCloseHandle")
 	procIcmpSendEcho    = modIphlpapi.NewProc("IcmpSendEcho")

@@ -27,8 +27,8 @@ a few significant ways:
   the system clipboard to start pinging them; pasting an already-tracked
   target removes it instead (add/remove toggle). Multi-line pastes are
   supported.
-- **Runtime target management.** `C` clears all targets (stops every
-  pinger); `R` resets each target's stats/history in place without dropping
+- **Runtime target management.** `shift+c` clears all targets (stops every
+  pinger); `shift+r` resets each target's stats/history in place without dropping
   the connection.
 - **New `TTL` column**, and a `t` key to toggle the SPARK column between
   Unicode block characters and a plain-ASCII rendering (useful on Windows
@@ -39,10 +39,21 @@ a few significant ways:
 - **New `DOWN` column.** Tracks how long a target has been continuously
   unreachable, triggering after more than 5 consecutive failed rounds. The
   timer includes those initial failures (it doesn't start from zero once it
-  appears), stays pinned to when the outage began, and — once the target
-  recovers — keeps showing the outage's final length for one minute before
-  clearing. Failed rounds also render as red markers inline in the SPARK
-  column.
+  appears) and stays pinned to when the outage began. It reads as a clock
+  that only grows the units it needs: seconds up to `59`, `mm:ss` from
+  `01:00`, `hh:mm:ss` from `01:00:00`. Once the target recovers, the
+  outage's final length stays on screen in the same grey as the command
+  legend until the target goes down again. Failed rounds also render as red
+  markers inline in the SPARK column.
+- **Name resolution mode (`shift+d`).** Off by default (hostnames show as
+  entered). Press `shift+d` to switch it on: every hostname row then shows
+  the IPv4 address its pinger resolved, and names you paste afterwards turn
+  into their address on their own as soon as they resolve. Press it again to
+  get the names back. It only changes what the TARGET column shows — pings,
+  statistics and sparklines are untouched, and the filter, the TARGET sort
+  and `ctrl+v` all follow what's on screen (pasting the address you see for a
+  hostname removes that row). The legend shows the current state:
+  `[shift+d] resolve off` / `[shift+d] resolve on`.
 - Duration formatting throughout is fixed to always render in milliseconds
   (never falling back to seconds for an exact-zero value) with AVG/JITTER
   capped at 2 decimal places.
@@ -70,8 +81,9 @@ to start empty and add targets via `ctrl+v` once the UI is up.
 | `enter`              | Apply the filter (stay filtered, exit edit mode)                                                                 |
 | `esc`                | Clear an active filter                                                                                           |
 | `ctrl+v`             | Paste target(s) from clipboard — pasting an existing target removes it                                          |
-| `C`                  | Clear all targets                                                                                                |
-| `R`                  | Reset stats for all targets (keeps them running)                                                                 |
+| `shift+c`            | Clear all targets                                                                                                |
+| `shift+r`            | Reset stats for all targets (keeps them running)                                                                 |
+| `shift+d`            | Toggle name resolution: show hostnames as the IPs being pinged (`resolve on`) or as entered (`resolve off`)       |
 | `t`                  | Toggle SPARK column between Unicode and ASCII rendering                                                          |
 | `q` / `ctrl-c`       | Quit                                                                                                              |
 

@@ -180,7 +180,7 @@ type pingerManager struct {
 
 	mu      sync.Mutex
 	cancels map[string]context.CancelFunc
-	hosts   map[string]string    // id -> host, so ActionReset can restart without the UI re-sending Host
+	hosts   map[string]string        // id -> host, so ActionReset can restart without the UI re-sending Host
 	done    map[string]chan struct{} // id -> channel closed when that id's goroutine returns
 	wg      sync.WaitGroup
 }

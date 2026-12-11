@@ -41,6 +41,9 @@ type columnDef struct {
 // has no scalar either. DOWN sits in tier 0 (always visible, never
 // hidden by narrow terminals) since an active outage is exactly the
 // kind of thing that shouldn't disappear when the window gets small.
+// Its width is 9, not 8: cells are rendered with PaddingRight(1)
+// inside Width(w), so content gets w-1 characters, and the longest
+// value ("hh:mm:ss", see formatDownDuration) needs 8.
 var columns = []columnDef{
 	{header: "TARGET", width: 28, tier: 0, sortable: true},
 	{header: "RTT", width: 10, tier: 0, sortable: true},
@@ -49,7 +52,7 @@ var columns = []columnDef{
 	{header: "MAX", width: 10, tier: 3, sortable: true},
 	{header: "JITTER", width: 10, tier: 0, sortable: true},
 	{header: "LOSS%", width: 8, tier: 0, sortable: true},
-	{header: "DOWN", width: 8, tier: 0, sortable: false},
+	{header: "DOWN", width: 9, tier: 0, sortable: false},
 	{header: "SENT/LOST", width: 12, tier: 2, sortable: false},
 	{header: "TTL", width: 6, tier: 2, sortable: false},
 	{header: "SPARK", width: sparkWidth + 2, tier: 1, sortable: false},
@@ -161,20 +164,27 @@ type Model struct {
 	updates     <-chan pinger.StatsUpdate
 	stats       map[string]pinger.StatsUpdate
 	history     map[string][]sparkSample // per-target ring buffer for the sparkline
-	termWidth   int                        // last WindowSizeMsg width; 0 until first event (renders all columns)
-	termHeight  int                        // last WindowSizeMsg height; 0 until first event
-	offset      int                        // first row index shown when content overflows viewport
-	filterMode  bool                       // true while user is typing into the filter
-	filter      string                     // active filter; empty == no filter
-	sortCol     int                        // -1 = no sort (insertion order); otherwise index into columns
-	sortDesc    bool                       // direction when sortCol >= 0; default true (worst first)
-	keepDropped bool                       // if true, dropped rows stay visible with final stats
-	styler      styler                     // colors for RTT/JITTER/LOSS%; disabled styler is a no-op
+	termWidth   int                      // last WindowSizeMsg width; 0 until first event (renders all columns)
+	termHeight  int                      // last WindowSizeMsg height; 0 until first event
+	offset      int                      // first row index shown when content overflows viewport
+	filterMode  bool                     // true while user is typing into the filter
+	filter      string                   // active filter; empty == no filter
+	sortCol     int                      // -1 = no sort (insertion order); otherwise index into columns
+	sortDesc    bool                     // direction when sortCol >= 0; default true (worst first)
+	keepDropped bool                     // if true, dropped rows stay visible with final stats
+	styler      styler                   // colors for RTT/JITTER/LOSS%; disabled styler is a no-op
 
-	maxHosts   int              // cap passed through to target.Expand on every paste
-	cmds       chan<- TargetCmd // add/remove instructions consumed by main's pinger manager
-	pasteMsg   string           // transient status line shown after a paste (success or error)
-	readClip   func() (string, error) // clipboard reader; swappable in tests
+	maxHosts int                    // cap passed through to target.Expand on every paste
+	cmds     chan<- TargetCmd       // add/remove instructions consumed by main's pinger manager
+	pasteMsg string                 // transient status line shown after a paste (success or error)
+	readClip func() (string, error) // clipboard reader; swappable in tests
+	// resolveNames is the "shift+d" display mode. Off (the default):
+	// the TARGET column shows each row exactly as it was entered. On:
+	// a row whose pinger has resolved its hostname shows the IP
+	// address instead. It only changes what's drawn — the row's ID
+	// (the key for its stats, history and pinger) never changes, so
+	// toggling it touches no pingers and loses no statistics.
+	resolveNames bool
 
 	// sparkAscii selects the SPARK column's character set: Unicode
 	// eighth-block bars (▁▂▃▄▅▆▇█, the default) or a plain ASCII
@@ -189,8 +199,8 @@ type Model struct {
 	sparkAscii bool
 
 	// --- update check / self-update state ---
-	version         string                                          // this build's own version (e.g. "1.0.0"); "" or "dev" disables the update check entirely
-	checkUpdate     func(ctx context.Context) (*update.Release, error) // swappable in tests; nil disables checking
+	version         string                                                                     // this build's own version (e.g. "1.0.0"); "" or "dev" disables the update check entirely
+	checkUpdate     func(ctx context.Context) (*update.Release, error)                         // swappable in tests; nil disables checking
 	downloadUpdate  func(ctx context.Context, rel *update.Release) (exePath string, err error) // swappable in tests; nil disables the "U" key
 	updateAvailable bool
 	latestRelease   *update.Release
@@ -460,12 +470,27 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, clearPasteStatusAfter(pasteStatusDuration)
 		}
 		var added, removed int
-		alreadyTracked := make(map[string]bool, len(m.order))
+		// rowFor maps pasted text to the row it refers to: every row's
+		// ID, plus — with name resolution on — the address shown for
+		// it. That way pasting the IP you can SEE for a hostname row
+		// removes that row (the add/remove toggle), instead of
+		// starting a second pinger on the same address. A row's own ID
+		// always wins over another row's displayed address.
+		rowFor := make(map[string]string, len(m.order)*2)
 		for _, id := range m.order {
-			alreadyTracked[id] = true
+			rowFor[id] = id
+		}
+		if m.resolveNames {
+			for _, id := range m.order {
+				if shown := m.label(id); shown != id {
+					if _, taken := rowFor[shown]; !taken {
+						rowFor[shown] = id
+					}
+				}
+			}
 		}
 		for _, t := range msg.targets {
-			if alreadyTracked[t.ID] {
+			if rowID, ok := rowFor[t.ID]; ok {
 				// Toggle: already under ping → remove it. The pinger
 				// manager in main will cancel its goroutine; the row
 				// itself disappears once main stops emitting for it
@@ -474,18 +499,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// so the UI reflects the removal immediately rather
 				// than waiting on a race with the manager.
 				if m.cmds != nil {
-					m.cmds <- TargetCmd{Action: ActionRemove, ID: t.ID, Host: t.Host}
+					m.cmds <- TargetCmd{Action: ActionRemove, ID: rowID, Host: t.Host}
 				}
-				delete(m.stats, t.ID)
-				delete(m.history, t.ID)
-				m.order = removeID(m.order, t.ID)
+				delete(m.stats, rowID)
+				delete(m.history, rowID)
+				m.order = removeID(m.order, rowID)
 				removed++
 			} else {
 				if m.cmds != nil {
 					m.cmds <- TargetCmd{Action: ActionAdd, ID: t.ID, Host: t.Host}
 				}
 				m.order = append(m.order, t.ID)
-				alreadyTracked[t.ID] = true
+				rowFor[t.ID] = t.ID
 				added++
 			}
 		}
@@ -652,6 +677,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, m.downloadUpdateCmd()
 			}
 			return m, nil
+		case "D":
+			// Toggle name resolution. Purely a display switch: with it on,
+			// hostname rows show the IP their pinger resolved (see
+			// resolveNames and displayName); with it off they show the
+			// name as entered. No pinger is touched and no stats are
+			// lost, so it flips instantly and is freely reversible. The
+			// visible set can change (the filter matches what's shown),
+			// so re-clamp the scroll offset.
+			m.resolveNames = !m.resolveNames
+			clampOffset(&m)
+			return m, nil
 		}
 		return m, nil
 
@@ -687,13 +723,14 @@ func (m Model) View() string {
 	case m.filter != "":
 		text = fmt.Sprintf("filter: %s  [/] edit  [esc] clear  [q] quit", m.filter)
 	case m.sortCol >= 0:
-		text = fmt.Sprintf("[q] quit  [/] filter  [↑/↓] scroll  [s/S] sort: %s %s  [r] reverse  [ctrl+v] paste  [C] clear  [R] reset  [t] spark",
-			sortName(m.sortCol), sortArrow(m.sortDesc))
+		text = fmt.Sprintf("[q] quit  [/] filter  [↑/↓] scroll  [s/S] sort: %s %s  [r] reverse  [ctrl+v] paste  [shift+c] clear  [shift+r] reset  [shift+d] resolve %s  [t] spark",
+			sortName(m.sortCol), sortArrow(m.sortDesc), onOff(m.resolveNames))
 	default:
-		text = "[q] quit  [/] filter  [↑/↓] scroll  [s/S] sort  [ctrl+v] paste  [C] clear  [R] reset  [t] spark"
+		text = fmt.Sprintf("[q] quit  [/] filter  [↑/↓] scroll  [s/S] sort  [ctrl+v] paste  [shift+c] clear  [shift+r] reset  [shift+d] resolve %s  [t] spark",
+			onOff(m.resolveNames))
 	}
 
-	dim := lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+	dim := lipgloss.NewStyle().Foreground(dimColor)
 	green := lipgloss.NewStyle().Foreground(lipgloss.Color("10"))
 
 	// Right-hand segment: version always shown (when known), with a
@@ -714,6 +751,14 @@ func (m Model) View() string {
 
 	help := composeHelpLine(text, rightPlain, m.termWidth, dim, green, m.updateAvailable)
 	return m.renderTable() + "\n" + help
+}
+
+// onOff renders a mode flag the way the legend shows it.
+func onOff(b bool) string {
+	if b {
+		return "on"
+	}
+	return "off"
 }
 
 // composeHelpLine lays out the bottom status line: left is the
@@ -795,7 +840,7 @@ func truncateToWidth(s string, w int) string {
 func (m Model) renderTable() string {
 	visible := visibleColumns(m.termWidth)
 	sparkW := effectiveSparkWidth(m.termWidth)
-	fullRows := buildRows(m.visibleIDs(), m.stats, m.history, m.styler, sparkW, m.sparkAscii)
+	fullRows := buildRows(m.visibleIDs(), m.stats, m.history, m.styler, sparkW, m.sparkAscii, m.resolveNames)
 
 	headers := make([]string, len(visible))
 	for i, ci := range visible {
@@ -893,7 +938,9 @@ func (m Model) visibleIDs() []string {
 		f := strings.ToLower(m.filter)
 		out = make([]string, 0, len(m.order))
 		for _, id := range m.order {
-			if strings.Contains(strings.ToLower(id), f) {
+			// Match what's on screen: with name resolution on, that's
+			// the IP, not the name the row was entered under.
+			if strings.Contains(strings.ToLower(m.label(id)), f) {
 				out = append(out, id)
 			}
 		}
@@ -901,14 +948,17 @@ func (m Model) visibleIDs() []string {
 	if m.sortCol < 0 {
 		return out
 	}
-	// TARGET sort works on the ID string and doesn't need stats - keep
-	// it out of the missing-stats sink path so every row gets compared.
+	// TARGET sort works on the displayed label and doesn't need stats
+	// beyond that - keep it out of the missing-stats sink path so every
+	// row gets compared. Sorting by what's shown keeps the column
+	// looking sorted when name resolution swaps names for IPs.
 	if m.sortCol == 0 {
 		sort.SliceStable(out, func(i, j int) bool {
+			li, lj := m.label(out[i]), m.label(out[j])
 			if m.sortDesc {
-				return out[i] > out[j]
+				return li > lj
 			}
-			return out[i] < out[j]
+			return li < lj
 		})
 		return out
 	}
@@ -948,19 +998,44 @@ func (m Model) visibleIDs() []string {
 	return out
 }
 
+// displayName is what a row's TARGET cell shows. The row's ID — the
+// key its stats, history and pinger live under, and what a paste
+// toggles on — never changes; with showAddr (name resolution on), a
+// row whose pinger has reported the address it resolved shows that
+// address instead. Until the pinger has reported one (just added, or
+// its resolution failed) the entered name is shown, so a row never
+// goes blank. For an IP row the address equals the ID, so it reads the
+// same either way.
+func displayName(id string, stats map[string]pinger.StatsUpdate, showAddr bool) string {
+	if showAddr {
+		if s, ok := stats[id]; ok && s.Addr != "" {
+			return s.Addr
+		}
+	}
+	return id
+}
+
+// label is displayName for this model's current mode: what the person
+// sees for id right now. The filter and the TARGET sort go through it
+// so they act on the visible text.
+func (m Model) label(id string) string {
+	return displayName(id, m.stats, m.resolveNames)
+}
+
 // buildRows produces table rows in the stable order. A nil stats map
 // renders all targets in their initial "no data yet" state. sparkW is
 // the rendered sparkline width (see effectiveSparkWidth).
-func buildRows(order []string, stats map[string]pinger.StatsUpdate, history map[string][]sparkSample, st styler, sparkW int, sparkAscii bool) [][]string {
+func buildRows(order []string, stats map[string]pinger.StatsUpdate, history map[string][]sparkSample, st styler, sparkW int, sparkAscii bool, showAddr bool) [][]string {
 	rows := make([][]string, len(order))
 	for i, id := range order {
 		s, ok := stats[id]
+		name := displayName(id, stats, showAddr)
 		if !ok {
-			rows[i] = []string{id, "—", "—", "—", "—", "—", "—", "—", "—", "—", formatSpark(nil, sparkW, sparkAscii, st)}
+			rows[i] = []string{name, "—", "—", "—", "—", "—", "—", "—", "—", "—", formatSpark(nil, sparkW, sparkAscii, st)}
 			continue
 		}
 		rows[i] = []string{
-			id,
+			name,
 			st.render(formatRTT(s), rttLevel(s)),
 			formatDur(s.MinRTT, s.Recv, false),
 			formatDur(s.AvgRTT, s.Recv, true),
@@ -1091,12 +1166,38 @@ func formatTTL(s pinger.StatsUpdate) string {
 	return "—"
 }
 
-// downGracePeriod is how long a recently-recovered target's final
-// outage duration stays visible in the DOWN column after the ping
-// starts working again, before falling back to the placeholder —
-// "quando il ping ritorna a funzionare, lascia visibile il valore per
-// 1 minuto" (v1.2.1).
-const downGracePeriod = time.Minute
+// maxDownHours caps the hours component of formatDownDuration. The
+// DOWN column is sized for "hh:mm:ss" (8 characters of content); an
+// outage past 99 hours would otherwise print a 3-digit hours field,
+// overflow the column, and wrap onto a second line, breaking the
+// table layout. At that point (over four days down) the exact figure
+// has long stopped mattering, so it simply pins at 99:59:59.
+const maxDownHours = 99
+
+// formatDownDuration renders an outage length as a clock-style
+// timer in which a component only appears once the one below it has
+// rolled over: plain seconds ("07") up to the 59th second, "mm:ss"
+// ("01:00") from the 60th second on, and "hh:mm:ss" ("01:00:00") from
+// the 60th minute on. Every component shown is zero-padded to two
+// digits, so the text width only ever grows at those two rollovers
+// rather than jittering on every tick.
+func formatDownDuration(d time.Duration) string {
+	secs := int64(d / time.Second)
+	if secs < 0 {
+		secs = 0
+	}
+	h, m, s := secs/3600, (secs%3600)/60, secs%60
+	switch {
+	case secs < 60:
+		return fmt.Sprintf("%02d", s)
+	case secs < 3600:
+		return fmt.Sprintf("%02d:%02d", m, s)
+	}
+	if h > maxDownHours {
+		h, m, s = maxDownHours, 59, 59
+	}
+	return fmt.Sprintf("%02d:%02d:%02d", h, m, s)
+}
 
 // formatDown reports how long a target has been continuously down
 // (more than 5 consecutive failed rounds — see DownSince's doc on
@@ -1107,30 +1208,26 @@ const downGracePeriod = time.Minute
 // first time it appears, instead of seeming to start from zero.
 //
 // Once recovered, the FINAL frozen duration (LastDownDuration) stays
-// visible for downGracePeriod after RecoveredAt, so a brief glance at
-// the table still shows "it was down for Ns" even after it's already
-// back up — then reverts to the placeholder once the grace period
-// elapses.
+// on screen indefinitely — it is the record of the last outage, and
+// only gets replaced if the target goes down again (or the pinger is
+// restarted by a reset). A target that has never been down shows the
+// placeholder.
 func formatDown(s pinger.StatsUpdate) string {
 	if !s.DownSince.IsZero() {
-		secs := int64(time.Since(s.DownSince) / time.Second)
-		if secs < 0 {
-			secs = 0
-		}
-		return fmt.Sprintf("%ds", secs)
+		return formatDownDuration(time.Since(s.DownSince))
 	}
-	if !s.RecoveredAt.IsZero() && time.Since(s.RecoveredAt) < downGracePeriod {
-		secs := int64(s.LastDownDuration / time.Second)
-		if secs < 0 {
-			secs = 0
-		}
-		return fmt.Sprintf("%ds", secs)
+	if !s.RecoveredAt.IsZero() {
+		return formatDownDuration(s.LastDownDuration)
 	}
 	return "—"
 }
 
 // level classifies a metric value into a color bucket. levelNeutral
 // means "no data" / "no verdict" - styler renders it without color.
+// levelDim is the odd one out: it carries no verdict either, but it
+// DOES render — in the same muted grey as the command legend — for
+// values that are history rather than live state (see downLevel).
+// It sits last so the numeric values of the earlier levels stay put.
 type level int
 
 const (
@@ -1138,6 +1235,7 @@ const (
 	levelGood
 	levelWarn
 	levelCrit
+	levelDim
 )
 
 // Threshold defaults: chosen to match common sysadmin intuition for
@@ -1215,30 +1313,32 @@ func lossLevel(s pinger.StatsUpdate) level {
 	}
 }
 
-// downLevel is binary: a target is either currently down (critical)
-// or it isn't (neutral) — there's no "warn" middle ground for an
-// outage the way there is for RTT/jitter/loss magnitude.
-// downLevel is critical while actively down. During the post-recovery
-// grace period (see formatDown's doc) it drops to warn rather than
-// staying critical — the target isn't failing anymore, but the recent
-// outage is still worth a glance, distinct from "actively down right
-// now".
+// downLevel is critical (red) while the target is actively down. Once
+// it has recovered, the frozen length of that outage stays on screen
+// as history rather than live state, so it renders in the muted grey
+// of the command legend (levelDim) — present, but visibly not an
+// alarm. A target that has never been down has nothing to color.
 func downLevel(s pinger.StatsUpdate) level {
 	if !s.DownSince.IsZero() {
 		return levelCrit
 	}
-	if !s.RecoveredAt.IsZero() && time.Since(s.RecoveredAt) < downGracePeriod {
-		return levelWarn
+	if !s.RecoveredAt.IsZero() {
+		return levelDim
 	}
 	return levelNeutral
 }
+
+// dimColor is the muted grey shared by the command legend and by
+// values that are history rather than live state (levelDim), so the
+// two always match.
+const dimColor = lipgloss.Color("241")
 
 // styler wraps cell strings in lipgloss color styles. The zero value
 // (enabled=false) is a no-op renderer, so passing styler{} disables
 // coloring without special-casing callers.
 type styler struct {
-	enabled          bool
-	good, warn, crit lipgloss.Style
+	enabled               bool
+	good, warn, crit, dim lipgloss.Style
 }
 
 func newStyler(enabled bool) styler {
@@ -1250,6 +1350,7 @@ func newStyler(enabled bool) styler {
 		good:    lipgloss.NewStyle().Foreground(lipgloss.Color("10")),
 		warn:    lipgloss.NewStyle().Foreground(lipgloss.Color("11")),
 		crit:    lipgloss.NewStyle().Foreground(lipgloss.Color("9")),
+		dim:     lipgloss.NewStyle().Foreground(dimColor),
 	}
 }
 
@@ -1264,6 +1365,8 @@ func (st styler) render(s string, l level) string {
 		return st.warn.Render(s)
 	case levelCrit:
 		return st.crit.Render(s)
+	case levelDim:
+		return st.dim.Render(s)
 	}
 	return s
 }

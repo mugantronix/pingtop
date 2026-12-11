@@ -101,7 +101,7 @@ func TestFormatSentLost(t *testing.T) {
 }
 
 func TestBuildRowsInitial(t *testing.T) {
-	rows := buildRows([]string{"1.1.1.1", "8.8.8.8"}, nil, nil, styler{}, sparkWidth, false)
+	rows := buildRows([]string{"1.1.1.1", "8.8.8.8"}, nil, nil, styler{}, sparkWidth, false, false)
 	if len(rows) != 2 {
 		t.Fatalf("expected 2 rows, got %d", len(rows))
 	}
@@ -442,12 +442,12 @@ func TestAppendHistoryRingBuffer(t *testing.T) {
 }
 
 func TestEffectiveSparkWidthClaimsSlack(t *testing.T) {
-	// All 11 columns visible total to 28+10+10+10+10+10+8+8+12+6+(20+2)=134.
-	// At termWidth=174 there are 40 chars of slack — spark should claim it.
-	got := effectiveSparkWidth(174)
-	want := sparkWidth + (174 - 134)
+	// All 11 columns visible total to 28+10+10+10+10+10+8+9+12+6+(20+2)=135.
+	// At termWidth=175 there are 40 chars of slack — spark should claim it.
+	got := effectiveSparkWidth(175)
+	want := sparkWidth + (175 - 135)
 	if got != want {
-		t.Errorf("at termWidth=174 spark should be %d, got %d", want, got)
+		t.Errorf("at termWidth=175 spark should be %d, got %d", want, got)
 	}
 }
 
@@ -459,10 +459,10 @@ func TestEffectiveSparkWidthCapped(t *testing.T) {
 }
 
 func TestEffectiveSparkWidthDefaultWhenNoSlack(t *testing.T) {
-	// At termWidth=134 the columns exactly fill: no slack.
-	got := effectiveSparkWidth(134)
+	// At termWidth=135 the columns exactly fill: no slack.
+	got := effectiveSparkWidth(135)
 	if got != sparkWidth {
-		t.Errorf("at termWidth=134 (exact fit) spark should be default %d, got %d", sparkWidth, got)
+		t.Errorf("at termWidth=135 (exact fit) spark should be default %d, got %d", sparkWidth, got)
 	}
 }
 
@@ -578,27 +578,159 @@ func TestTimedOutKeepsStaleValueButTurnsCritical(t *testing.T) {
 
 func TestFormatDownNotDown(t *testing.T) {
 	if got := formatDown(pinger.StatsUpdate{}); got != "—" {
-		t.Errorf("expected placeholder when DownSince is zero, got %q", got)
+		t.Errorf("expected placeholder when the target has never been down, got %q", got)
 	}
 }
 
-func TestFormatDownShowsElapsedSeconds(t *testing.T) {
+func TestFormatDownDuration(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		d    time.Duration
+		want string
+	}{
+		{"zero", 0, "00"},
+		{"one second", time.Second, "01"},
+		{"sub-second truncates", 999 * time.Millisecond, "00"},
+		{"59 seconds: minutes still hidden", 59 * time.Second, "59"},
+		{"60 seconds: minutes appear", 60 * time.Second, "01:00"},
+		{"one minute five", 65 * time.Second, "01:05"},
+		{"59:59: hours still hidden", 59*time.Minute + 59*time.Second, "59:59"},
+		{"60 minutes: hours appear", time.Hour, "01:00:00"},
+		{"1h 2m 3s", time.Hour + 2*time.Minute + 3*time.Second, "01:02:03"},
+		{"99:59:59 is the last exact value", 99*time.Hour + 59*time.Minute + 59*time.Second, "99:59:59"},
+		{"past 99 hours pins at the cap", 100 * time.Hour, "99:59:59"},
+		{"negative clamps to zero", -5 * time.Second, "00"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatDownDuration(tc.d); got != tc.want {
+				t.Errorf("formatDownDuration(%v) = %q, want %q", tc.d, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDownColumnFitsLongestValue(t *testing.T) {
+	// Cells are rendered with PaddingRight(1) inside Width(w), so the
+	// usable content width is w-1. The longest value formatDownDuration
+	// can produce must fit, or it wraps onto a second line and breaks
+	// the table.
+	var width int
+	for _, c := range columns {
+		if c.header == "DOWN" {
+			width = c.width
+		}
+	}
+	longest := formatDownDuration(1000 * time.Hour)
+	if len(longest) > width-1 {
+		t.Errorf("DOWN column content width %d can't hold %q (%d chars)", width-1, longest, len(longest))
+	}
+}
+
+func TestFormatDownShowsElapsedWhileDown(t *testing.T) {
 	s := pinger.StatsUpdate{DownSince: time.Now().Add(-7 * time.Second)}
 	got := formatDown(s)
 	// Allow a small tolerance since time.Since ticks forward between
 	// setting DownSince above and formatDown's own time.Since call.
-	if got != "7s" && got != "8s" {
-		t.Errorf("expected approximately 7s elapsed, got %q", got)
+	if got != "07" && got != "08" {
+		t.Errorf("expected approximately 07 elapsed, got %q", got)
+	}
+}
+
+func TestFormatDownLongOutageUsesClockFormat(t *testing.T) {
+	s := pinger.StatsUpdate{DownSince: time.Now().Add(-(time.Hour + 2*time.Minute + 3*time.Second))}
+	got := formatDown(s)
+	if got != "01:02:03" && got != "01:02:04" {
+		t.Errorf("expected approximately 01:02:03 elapsed, got %q", got)
+	}
+}
+
+func TestFormatDownCountIncludesInitialFailures(t *testing.T) {
+	// DownSince, as produced by the pinger, is stamped at the streak's
+	// FIRST failure — not when the 5-failure threshold was crossed.
+	// formatDown just does time.Since(DownSince), so this confirms it
+	// doesn't apply any offset that would hide that: a DownSince from
+	// 35s ago must read ~35, not ~30.
+	s := pinger.StatsUpdate{DownSince: time.Now().Add(-35 * time.Second)}
+	got := formatDown(s)
+	if got != "35" && got != "36" {
+		t.Errorf("expected approximately 35 elapsed, got %q", got)
+	}
+}
+
+func TestFormatDownShowsFrozenValueAfterRecovery(t *testing.T) {
+	s := pinger.StatsUpdate{
+		RecoveredAt:      time.Now().Add(-10 * time.Second),
+		LastDownDuration: 42 * time.Second,
+	}
+	if got := formatDown(s); got != "42" {
+		t.Errorf("expected the frozen outage duration 42, got %q", got)
+	}
+}
+
+func TestFormatDownFrozenValueNeverExpires(t *testing.T) {
+	// The recorded outage length stays on screen no matter how long ago
+	// the target recovered — there's no grace period after which it
+	// reverts to the placeholder.
+	for _, ago := range []time.Duration{time.Minute + time.Second, 10 * time.Minute, 72 * time.Hour} {
+		s := pinger.StatsUpdate{
+			RecoveredAt:      time.Now().Add(-ago),
+			LastDownDuration: 75 * time.Second,
+		}
+		if got := formatDown(s); got != "01:15" {
+			t.Errorf("recovered %v ago: expected the frozen 01:15 to stay visible, got %q", ago, got)
+		}
+	}
+}
+
+func TestFormatDownFrozenValueDoesNotLiveIncrement(t *testing.T) {
+	// The post-recovery value is the FINAL outage length, frozen at
+	// recovery — it must not keep counting up like the live DownSince
+	// path does. Same LastDownDuration, different RecoveredAt times,
+	// must render identically.
+	base := pinger.StatsUpdate{LastDownDuration: 20 * time.Second}
+	a := base
+	a.RecoveredAt = time.Now().Add(-5 * time.Second)
+	b := base
+	b.RecoveredAt = time.Now().Add(-45 * time.Second)
+	if got := formatDown(a); got != "20" {
+		t.Errorf("expected frozen 20, got %q", got)
+	}
+	if got := formatDown(b); got != "20" {
+		t.Errorf("expected frozen 20 regardless of how long ago recovery happened, got %q", got)
+	}
+}
+
+func TestFormatDownActiveOutageTakesPriorityOverRecovered(t *testing.T) {
+	// A target that went down AGAIN after an earlier recovery carries
+	// both a live DownSince and an old RecoveredAt; the live count
+	// must win over the stale recorded value.
+	s := pinger.StatsUpdate{
+		DownSince:        time.Now().Add(-5 * time.Second),
+		RecoveredAt:      time.Now().Add(-2 * time.Hour),
+		LastDownDuration: 99 * time.Second,
+	}
+	got := formatDown(s)
+	if got != "05" && got != "06" {
+		t.Errorf("expected the live active-outage value (05) to take priority, got %q", got)
 	}
 }
 
 func TestDownLevel(t *testing.T) {
 	if got := downLevel(pinger.StatsUpdate{}); got != levelNeutral {
-		t.Errorf("expected levelNeutral when not down, got %d", got)
+		t.Errorf("expected levelNeutral when never down, got %d", got)
 	}
 	down := pinger.StatsUpdate{DownSince: time.Now()}
 	if got := downLevel(down); got != levelCrit {
 		t.Errorf("expected levelCrit when down, got %d", got)
+	}
+}
+
+func TestDownLevelAfterRecoveryIsDimAndStaysDim(t *testing.T) {
+	for _, ago := range []time.Duration{10 * time.Second, 10 * time.Minute, 72 * time.Hour} {
+		s := pinger.StatsUpdate{RecoveredAt: time.Now().Add(-ago), LastDownDuration: 30 * time.Second}
+		if got := downLevel(s); got != levelDim {
+			t.Errorf("recovered %v ago: expected levelDim, got %d", ago, got)
+		}
 	}
 }
 
@@ -607,105 +739,17 @@ func TestViewShowsDownColumnWhenTargetIsDown(t *testing.T) {
 	m := newTestModel([]string{"1.1.1.1"}, updates, false, false)
 	m.termWidth = 200
 
-	mm, _ := m.Update(statsMsg{TargetID: "1.1.1.1", Sent: 10, Recv: 0, TimedOut: true, DownSince: time.Now().Add(-12 * time.Second)})
+	mm, _ := m.Update(statsMsg{TargetID: "1.1.1.1", Sent: 10, Recv: 0, TimedOut: true, DownSince: time.Now().Add(-125 * time.Second)})
 	view := mm.(Model).View()
 	if !strings.Contains(view, "DOWN") {
 		t.Errorf("expected DOWN column header in view, got:\n%s", view)
 	}
-	if !strings.Contains(view, "12s") {
-		t.Errorf("expected the down duration in view, got:\n%s", view)
+	if !strings.Contains(view, "02:05") && !strings.Contains(view, "02:06") {
+		t.Errorf("expected the down duration (02:05) in view, got:\n%s", view)
 	}
 }
 
-// --- v1.2.1: down timer includes the first 5 lost pings, and stays
-// visible (frozen) for a minute after recovery ---
-
-func TestFormatDownDuringActiveOutageIncludesInitialFailures(t *testing.T) {
-	// DownSince, as produced by the pinger, is stamped at the streak's
-	// FIRST failure — not when the 5-failure threshold was crossed.
-	// formatDown just does time.Since(DownSince), so this is really
-	// confirming formatDown doesn't apply any additional offset that
-	// would hide that: a DownSince from 35s ago must read ~35s, not
-	// ~30s (as it would if something were quietly subtracting the
-	// grace/threshold window).
-	s := pinger.StatsUpdate{DownSince: time.Now().Add(-35 * time.Second)}
-	got := formatDown(s)
-	if got != "35s" && got != "36s" {
-		t.Errorf("expected approximately 35s elapsed, got %q", got)
-	}
-}
-
-func TestFormatDownShowsFrozenValueDuringGracePeriod(t *testing.T) {
-	s := pinger.StatsUpdate{
-		RecoveredAt:      time.Now().Add(-10 * time.Second),
-		LastDownDuration: 42 * time.Second,
-	}
-	if got := formatDown(s); got != "42s" {
-		t.Errorf("expected the frozen 42s outage duration during the grace period, got %q", got)
-	}
-}
-
-func TestFormatDownFrozenValueDoesNotLiveIncrement(t *testing.T) {
-	// The grace-period value is the FINAL outage length, frozen at
-	// recovery — it must not keep counting up like the live DownSince
-	// path does. Same LastDownDuration, two different RecoveredAt
-	// times (both still within the grace window) must render
-	// identically.
-	base := pinger.StatsUpdate{LastDownDuration: 20 * time.Second}
-	a := base
-	a.RecoveredAt = time.Now().Add(-5 * time.Second)
-	b := base
-	b.RecoveredAt = time.Now().Add(-45 * time.Second)
-	if got := formatDown(a); got != "20s" {
-		t.Errorf("expected frozen 20s, got %q", got)
-	}
-	if got := formatDown(b); got != "20s" {
-		t.Errorf("expected frozen 20s regardless of how long ago recovery happened (within grace), got %q", got)
-	}
-}
-
-func TestFormatDownClearsAfterGracePeriodExpires(t *testing.T) {
-	s := pinger.StatsUpdate{
-		RecoveredAt:      time.Now().Add(-61 * time.Second), // just past the 1-minute grace window
-		LastDownDuration: 42 * time.Second,
-	}
-	if got := formatDown(s); got != "—" {
-		t.Errorf("expected placeholder once the grace period has elapsed, got %q", got)
-	}
-}
-
-func TestFormatDownActiveOutageTakesPriorityOverGracePeriod(t *testing.T) {
-	// Defensive: if a StatsUpdate somehow carried both an active
-	// DownSince AND a recent RecoveredAt (shouldn't happen given the
-	// pinger's own logic, but the UI's formatDown shouldn't silently
-	// prefer the stale grace-period value over the live one), the
-	// active outage must win.
-	s := pinger.StatsUpdate{
-		DownSince:        time.Now().Add(-5 * time.Second),
-		RecoveredAt:      time.Now().Add(-2 * time.Second),
-		LastDownDuration: 99 * time.Second,
-	}
-	got := formatDown(s)
-	if got != "5s" {
-		t.Errorf("expected the live active-outage value (5s) to take priority, got %q", got)
-	}
-}
-
-func TestDownLevelDuringGracePeriodIsWarnNotCritical(t *testing.T) {
-	s := pinger.StatsUpdate{RecoveredAt: time.Now().Add(-10 * time.Second), LastDownDuration: 30 * time.Second}
-	if got := downLevel(s); got != levelWarn {
-		t.Errorf("expected levelWarn during the post-recovery grace period, got %d", got)
-	}
-}
-
-func TestDownLevelAfterGracePeriodIsNeutral(t *testing.T) {
-	s := pinger.StatsUpdate{RecoveredAt: time.Now().Add(-61 * time.Second), LastDownDuration: 30 * time.Second}
-	if got := downLevel(s); got != levelNeutral {
-		t.Errorf("expected levelNeutral once the grace period has elapsed, got %d", got)
-	}
-}
-
-func TestViewShowsFrozenDownValueDuringGracePeriod(t *testing.T) {
+func TestViewShowsFrozenDownValueAfterRecovery(t *testing.T) {
 	updates := make(chan pinger.StatsUpdate, 4)
 	m := newTestModel([]string{"1.1.1.1"}, updates, false, false)
 	m.termWidth = 200
@@ -715,12 +759,47 @@ func TestViewShowsFrozenDownValueDuringGracePeriod(t *testing.T) {
 		Sent:             20,
 		Recv:             20,
 		RTT:              5 * time.Millisecond,
-		RecoveredAt:      time.Now().Add(-3 * time.Second),
-		LastDownDuration: 27 * time.Second,
+		RecoveredAt:      time.Now().Add(-2 * time.Hour), // long past any old grace window
+		LastDownDuration: 27*time.Minute + 5*time.Second,
 	})
 	view := mm.(Model).View()
-	if !strings.Contains(view, "27s") {
-		t.Errorf("expected the frozen 27s outage duration still visible after recovery, got:\n%s", view)
+	if !strings.Contains(view, "27:05") {
+		t.Errorf("expected the frozen 27:05 outage duration still visible, got:\n%s", view)
+	}
+}
+
+func TestRecoveredDownValueRendersInLegendGrey(t *testing.T) {
+	// Force ANSI so the renderer actually emits codes (same pattern as
+	// TestStylerEnabledAddsANSI).
+	old := lipgloss.DefaultRenderer().ColorProfile()
+	lipgloss.SetColorProfile(termenv.ANSI)
+	defer lipgloss.SetColorProfile(old)
+
+	st := newStyler(true)
+	stats := map[string]pinger.StatsUpdate{
+		"1.1.1.1": {
+			Sent: 20, Recv: 20, RTT: 5 * time.Millisecond,
+			RecoveredAt:      time.Now().Add(-time.Hour),
+			LastDownDuration: 27*time.Minute + 5*time.Second,
+		},
+	}
+	rows := buildRows([]string{"1.1.1.1"}, stats, nil, st, sparkWidth, false, false)
+
+	const downCol = 7 // TARGET RTT MIN AVG MAX JITTER LOSS% DOWN
+	want := lipgloss.NewStyle().Foreground(dimColor).Render("27:05")
+	if rows[0][downCol] != want {
+		t.Errorf("expected the recovered DOWN cell in the legend grey\n got=%q\nwant=%q", rows[0][downCol], want)
+	}
+	if !strings.Contains(rows[0][downCol], "\x1b[") {
+		t.Errorf("expected an ANSI escape on the grey DOWN cell, got %q", rows[0][downCol])
+	}
+}
+
+func TestDimStyleSharesLegendColor(t *testing.T) {
+	// The legend and the dim level must stay the same grey; both read
+	// dimColor, and this pins that nobody re-hardcodes one of them.
+	if got := newStyler(true).dim.GetForeground(); got != dimColor {
+		t.Errorf("styler dim foreground = %v, want the shared dimColor %v", got, dimColor)
 	}
 }
 
@@ -851,7 +930,7 @@ func TestLossLevel(t *testing.T) {
 
 func TestStylerDisabled(t *testing.T) {
 	st := newStyler(false)
-	for _, l := range []level{levelNeutral, levelGood, levelWarn, levelCrit} {
+	for _, l := range []level{levelNeutral, levelGood, levelWarn, levelCrit, levelDim} {
 		if got := st.render("hello", l); got != "hello" {
 			t.Errorf("disabled styler should be a no-op, got %q for level %d", got, l)
 		}
@@ -869,7 +948,7 @@ func TestStylerEnabledAddsANSI(t *testing.T) {
 	if got := st.render("hello", levelNeutral); got != "hello" {
 		t.Errorf("neutral should bypass coloring even when enabled, got %q", got)
 	}
-	for _, l := range []level{levelGood, levelWarn, levelCrit} {
+	for _, l := range []level{levelGood, levelWarn, levelCrit, levelDim} {
 		got := st.render("hello", l)
 		if !strings.Contains(got, "\x1b[") {
 			t.Errorf("level %d should add ANSI escape, got %q", l, got)
@@ -1104,13 +1183,13 @@ func TestVisibleColumns(t *testing.T) {
 		want      string
 	}{
 		{"unset: render all", 0, full},
-		{"exactly fits all", 134, full},
-		{"one shy of all: drop MIN/AVG/MAX", 133, noMMM},
-		{"fits without MIN/AVG/MAX", 104, noMMM},
-		{"one shy: drop SENT/LOST and TTL too", 103, noSent},
-		{"fits without SENT/LOST and TTL", 86, noSent},
-		{"one shy: drop SPARK too", 85, noSpark},
-		{"fits at minimum", 64, noSpark},
+		{"exactly fits all", 135, full},
+		{"one shy of all: drop MIN/AVG/MAX", 134, noMMM},
+		{"fits without MIN/AVG/MAX", 105, noMMM},
+		{"one shy: drop SENT/LOST and TTL too", 104, noSent},
+		{"fits without SENT/LOST and TTL", 87, noSent},
+		{"one shy: drop SPARK too", 86, noSpark},
+		{"fits at minimum", 65, noSpark},
 		{"narrower than minimum: stay at 5", 30, noSpark},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1675,7 +1754,7 @@ func TestUpdateDownloadFailureShowsErrorAndDoesNotQuit(t *testing.T) {
 func TestComposeHelpLineTruncatesLeftWhenTight(t *testing.T) {
 	dim := lipgloss.NewStyle()
 	green := lipgloss.NewStyle()
-	left := "[q] quit  [/] filter  [↑/↓] scroll  [s/S] sort  [ctrl+v] paste  [C] clear  [R] reset  [t] spark"
+	left := "[q] quit  [/] filter  [↑/↓] scroll  [s/S] sort  [ctrl+v] paste  [shift+c] clear  [shift+r] reset  [shift+d] resolve  [t] spark"
 	right := "press [shift+u] to upgrade  v1.0.0"
 
 	got := composeHelpLine(left, right, 50, dim, green, true)
@@ -1731,5 +1810,318 @@ func TestTruncateToWidth(t *testing.T) {
 		if got := truncateToWidth(tc.s, tc.w); got != tc.want {
 			t.Errorf("truncateToWidth(%q, %d) = %q, want %q", tc.s, tc.w, got, tc.want)
 		}
+	}
+}
+
+// --- Legend ---
+
+func TestHelpLineShowsFullShortcutsAndResolveState(t *testing.T) {
+	updates := make(chan pinger.StatsUpdate)
+	for _, sortCol := range []int{-1, 1} { // unsorted and sorted legends are separate strings
+		for _, resolve := range []bool{false, true} {
+			m := newTestModel([]string{"1.1.1.1"}, updates, false, false)
+			m.sortCol = sortCol
+			m.resolveNames = resolve // termWidth stays 0: the legend is never truncated
+			view := m.View()
+
+			want, other := "[shift+d] resolve off", "[shift+d] resolve on"
+			if resolve {
+				want, other = other, want
+			}
+			for _, w := range []string{want, "[shift+c] clear", "[shift+r] reset"} {
+				if !strings.Contains(view, w) {
+					t.Errorf("sortCol=%d resolve=%v: legend missing %q:\n%s", sortCol, resolve, w, view)
+				}
+			}
+			for _, bad := range []string{other, "[C] clear", "[R] reset"} {
+				if strings.Contains(view, bad) {
+					t.Errorf("sortCol=%d resolve=%v: legend wrongly shows %q:\n%s", sortCol, resolve, bad, view)
+				}
+			}
+		}
+	}
+}
+
+// --- Shift+D: name resolution display mode ---
+
+// drainCmds collects everything currently buffered on cmds.
+func drainCmds(cmds chan TargetCmd) []TargetCmd {
+	var out []TargetCmd
+	for {
+		select {
+		case c := <-cmds:
+			out = append(out, c)
+		default:
+			return out
+		}
+	}
+}
+
+// resolvedModel builds a model with a hostname row whose pinger has
+// reported the address it resolved to, plus a plain IP row, both with
+// stats and spark history — the state in which toggling resolution
+// must change the display and nothing else.
+func resolvedModel(cmds chan TargetCmd) Model {
+	updates := make(chan pinger.StatsUpdate)
+	m := New([]string{"www.google.com", "1.1.1.1"}, updates, false, false, cmds, 256, "")
+	m.termWidth = 200
+	for _, s := range []statsMsg{
+		{TargetID: "www.google.com", Addr: "142.250.180.4", Sent: 5, Recv: 5, RTT: 5 * time.Millisecond},
+		{TargetID: "1.1.1.1", Addr: "1.1.1.1", Sent: 5, Recv: 5, RTT: 7 * time.Millisecond},
+	} {
+		mm, _ := m.Update(s)
+		m = mm.(Model)
+	}
+	return m
+}
+
+func pressShiftD(m Model) Model {
+	mm, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'D'}})
+	return mm.(Model)
+}
+
+func TestResolveModeDefaultsToOff(t *testing.T) {
+	updates := make(chan pinger.StatsUpdate)
+	m := New([]string{"www.google.com"}, updates, false, false, nil, 256, "")
+	if m.resolveNames {
+		t.Error("name resolution must be off by default")
+	}
+	if !strings.Contains(m.View(), "[shift+d] resolve off") {
+		t.Errorf("legend should say resolve off by default, got:\n%s", m.View())
+	}
+}
+
+func TestShiftDTogglesResolveMode(t *testing.T) {
+	m := resolvedModel(nil)
+
+	m = pressShiftD(m)
+	if !m.resolveNames {
+		t.Fatal("first shift+d should switch name resolution on")
+	}
+	if !strings.Contains(m.View(), "[shift+d] resolve on") {
+		t.Errorf("legend should say resolve on, got:\n%s", m.View())
+	}
+
+	m = pressShiftD(m)
+	if m.resolveNames {
+		t.Fatal("second shift+d should switch it back off")
+	}
+	if !strings.Contains(m.View(), "[shift+d] resolve off") {
+		t.Errorf("legend should say resolve off again, got:\n%s", m.View())
+	}
+}
+
+func TestResolveOnShowsAddressInsteadOfName(t *testing.T) {
+	m := resolvedModel(nil)
+
+	off := m.View()
+	if !strings.Contains(off, "www.google.com") || strings.Contains(off, "142.250.180.4") {
+		t.Errorf("resolve off: expected the name, not the address:\n%s", off)
+	}
+
+	m = pressShiftD(m)
+	on := m.View()
+	if !strings.Contains(on, "142.250.180.4") || strings.Contains(on, "www.google.com") {
+		t.Errorf("resolve on: expected the address, not the name:\n%s", on)
+	}
+
+	// ...and back to names when switched off again.
+	m = pressShiftD(m)
+	back := m.View()
+	if !strings.Contains(back, "www.google.com") || strings.Contains(back, "142.250.180.4") {
+		t.Errorf("resolve off again: expected the name back:\n%s", back)
+	}
+}
+
+func TestResolveToggleTouchesNoPingersAndKeepsStats(t *testing.T) {
+	cmds := make(chan TargetCmd, 8)
+	m := resolvedModel(cmds)
+	before := m.stats["www.google.com"]
+	histBefore := len(m.history["www.google.com"])
+
+	m = pressShiftD(m)
+	m = pressShiftD(m)
+	m = pressShiftD(m)
+
+	if got := drainCmds(cmds); len(got) != 0 {
+		t.Errorf("toggling must not start/stop/restart any pinger, got %+v", got)
+	}
+	if !equalSlice(m.order, []string{"www.google.com", "1.1.1.1"}) {
+		t.Errorf("rows (and their IDs) must be untouched, got %v", m.order)
+	}
+	if m.stats["www.google.com"] != before {
+		t.Errorf("stats must be untouched\n got=%+v\nwant=%+v", m.stats["www.google.com"], before)
+	}
+	if len(m.history["www.google.com"]) != histBefore {
+		t.Errorf("spark history must be untouched, had %d samples, now %d", histBefore, len(m.history["www.google.com"]))
+	}
+}
+
+func TestResolveOnShowsNameUntilThePingerReportsAnAddress(t *testing.T) {
+	updates := make(chan pinger.StatsUpdate)
+	m := New([]string{"dns.google"}, updates, false, false, nil, 256, "")
+	m.termWidth = 200
+	m.resolveNames = true
+
+	// No stats at all yet (just added): never a blank cell.
+	if !strings.Contains(m.View(), "dns.google") {
+		t.Errorf("expected the name while nothing is known yet:\n%s", m.View())
+	}
+	// Stats without an address (e.g. its resolution failed).
+	mm, _ := m.Update(statsMsg{TargetID: "dns.google", LastErr: errors.New("resolve: no such host")})
+	if !strings.Contains(mm.(Model).View(), "dns.google") {
+		t.Errorf("expected the name when the pinger has no address to report:\n%s", mm.(Model).View())
+	}
+}
+
+func TestNameAddedWhileResolveOnTurnsIntoItsAddress(t *testing.T) {
+	updates := make(chan pinger.StatsUpdate)
+	cmds := make(chan TargetCmd, 8)
+	m := New(nil, updates, false, false, cmds, 256, "")
+	m.termWidth = 200
+	m.resolveNames = true
+	m.readClip = func() (string, error) { return "dns.google", nil }
+
+	mm, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlV})
+	mm, _ = mm.(Model).Update(cmd())
+	m = mm.(Model)
+	if !equalSlice(m.order, []string{"dns.google"}) {
+		t.Fatalf("expected the pasted name added as a row, got %v", m.order)
+	}
+	if got := drainCmds(cmds); len(got) != 1 || got[0].Action != ActionAdd || got[0].ID != "dns.google" {
+		t.Errorf("expected a pinger started for the name itself (the pinger does the resolving), got %+v", got)
+	}
+
+	// Its pinger resolves the name and reports the address: the row now
+	// shows it, with no further key press.
+	mm, _ = m.Update(statsMsg{TargetID: "dns.google", Addr: "8.8.8.8", Sent: 1, Recv: 1, RTT: 5 * time.Millisecond})
+	view := mm.(Model).View()
+	if !strings.Contains(view, "8.8.8.8") || strings.Contains(view, "dns.google") {
+		t.Errorf("expected the row to show the resolved address automatically:\n%s", view)
+	}
+}
+
+func TestResolveModeLeavesIPRowsAlone(t *testing.T) {
+	m := resolvedModel(nil)
+	for _, on := range []bool{false, true} {
+		m.resolveNames = on
+		if got := m.label("1.1.1.1"); got != "1.1.1.1" {
+			t.Errorf("resolve=%v: an IP row should read the same either way, got %q", on, got)
+		}
+	}
+}
+
+func TestDisplayName(t *testing.T) {
+	stats := map[string]pinger.StatsUpdate{
+		"www.google.com": {Addr: "142.250.180.4"},
+		"no-addr.test":   {},
+	}
+	for _, tc := range []struct {
+		name     string
+		id       string
+		showAddr bool
+		want     string
+	}{
+		{"off shows the name", "www.google.com", false, "www.google.com"},
+		{"on shows the address", "www.google.com", true, "142.250.180.4"},
+		{"on without an address falls back", "no-addr.test", true, "no-addr.test"},
+		{"on without stats falls back", "unknown.test", true, "unknown.test"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := displayName(tc.id, stats, tc.showAddr); got != tc.want {
+				t.Errorf("displayName(%q, showAddr=%v) = %q, want %q", tc.id, tc.showAddr, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFilterMatchesWhatIsDisplayed(t *testing.T) {
+	m := resolvedModel(nil)
+
+	m.filter = "google"
+	if got := m.visibleIDs(); !equalSlice(got, []string{"www.google.com"}) {
+		t.Errorf("resolve off: filtering by the name should match, got %v", got)
+	}
+	m.filter = "142.250"
+	if got := m.visibleIDs(); len(got) != 0 {
+		t.Errorf("resolve off: the address isn't shown, so it shouldn't match, got %v", got)
+	}
+
+	m.resolveNames = true
+	m.filter = "142.250"
+	if got := m.visibleIDs(); !equalSlice(got, []string{"www.google.com"}) {
+		t.Errorf("resolve on: filtering by the shown address should match, got %v", got)
+	}
+	m.filter = "google"
+	if got := m.visibleIDs(); len(got) != 0 {
+		t.Errorf("resolve on: the name isn't shown, so it shouldn't match, got %v", got)
+	}
+}
+
+func TestTargetSortFollowsWhatIsDisplayed(t *testing.T) {
+	updates := make(chan pinger.StatsUpdate)
+	m := New([]string{"b.example", "a.example"}, updates, false, false, nil, 256, "")
+	for _, s := range []statsMsg{
+		{TargetID: "b.example", Addr: "1.1.1.1", Sent: 1, Recv: 1, RTT: time.Millisecond},
+		{TargetID: "a.example", Addr: "9.9.9.9", Sent: 1, Recv: 1, RTT: time.Millisecond},
+	} {
+		mm, _ := m.Update(s)
+		m = mm.(Model)
+	}
+	m.sortCol = 0 // TARGET
+	m.sortDesc = false
+
+	if got := m.visibleIDs(); !equalSlice(got, []string{"a.example", "b.example"}) {
+		t.Errorf("resolve off: sorted by name, got %v", got)
+	}
+	m.resolveNames = true
+	if got := m.visibleIDs(); !equalSlice(got, []string{"b.example", "a.example"}) {
+		t.Errorf("resolve on: sorted by the shown address (1.1.1.1 < 9.9.9.9), got %v", got)
+	}
+}
+
+func pasteText(m Model, text string) Model {
+	m.readClip = func() (string, error) { return text, nil }
+	mm, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlV})
+	mm, _ = mm.(Model).Update(cmd())
+	return mm.(Model)
+}
+
+func TestPastingTheShownAddressRemovesTheRowWhenResolveOn(t *testing.T) {
+	cmds := make(chan TargetCmd, 8)
+	m := resolvedModel(cmds)
+	m.resolveNames = true
+
+	m = pasteText(m, "142.250.180.4")
+
+	if !equalSlice(m.order, []string{"1.1.1.1"}) {
+		t.Errorf("pasting the address shown for a hostname row should remove that row, got %v", m.order)
+	}
+	got := drainCmds(cmds)
+	if len(got) != 1 || got[0].Action != ActionRemove || got[0].ID != "www.google.com" {
+		t.Errorf("expected the remove to target the row's own ID (the name), got %+v", got)
+	}
+}
+
+func TestPastingTheAddressAddsARowWhenResolveOff(t *testing.T) {
+	cmds := make(chan TargetCmd, 8)
+	m := resolvedModel(cmds)
+
+	m = pasteText(m, "142.250.180.4")
+
+	if !equalSlice(m.order, []string{"www.google.com", "1.1.1.1", "142.250.180.4"}) {
+		t.Errorf("with resolve off the address isn't shown, so pasting it is a new target, got %v", m.order)
+	}
+}
+
+func TestPastingTheNameStillRemovesTheRowWhenResolveOn(t *testing.T) {
+	cmds := make(chan TargetCmd, 8)
+	m := resolvedModel(cmds)
+	m.resolveNames = true
+
+	m = pasteText(m, "www.google.com")
+
+	if !equalSlice(m.order, []string{"1.1.1.1"}) {
+		t.Errorf("pasting the row's own name should still toggle it off, got %v", m.order)
 	}
 }
